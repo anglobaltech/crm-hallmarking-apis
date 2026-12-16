@@ -1,51 +1,42 @@
-import { pool } from '../db.js';
-const db = (req) => pool;
+import { tenantCol, nextId, docsToRows, getTenantId } from '../db.js';
 
 export const getJewellers = async (req, res, next) => {
   try {
     const { search = '', status = 'All', page = 1, limit = 50 } = req.query;
-    const offset = (page - 1) * limit;
-
-    let whereClause = 'WHERE 1=1';
-    const params = [];
-    let paramIndex = 1;
+    const snap = await tenantCol('jewellers').orderBy('created_at', 'desc').get();
+    let rows = docsToRows(snap);
 
     if (status !== 'All') {
-      whereClause += ` AND status = $${paramIndex++}`;
-      params.push(status);
+      rows = rows.filter((r) => r.status === status);
     }
-
     if (search) {
-      whereClause += ` AND (name ILIKE $${paramIndex} OR owner_name ILIKE $${paramIndex} OR bis_license ILIKE $${paramIndex})`;
-      params.push(`%${search}%`);
-      paramIndex++;
+      const sq = String(search).toLowerCase();
+      rows = rows.filter((r) =>
+        (r.name || '').toLowerCase().includes(sq) ||
+        (r.owner_name || '').toLowerCase().includes(sq) ||
+        (r.bis_license || '').toLowerCase().includes(sq)
+      );
     }
 
-    const countResult = await db(req).query(
-      `SELECT COUNT(*) FROM jewellers ${whereClause}`,
-      params
-    );
+    const total = rows.length;
+    const p = parseInt(page, 10) || 1;
+    const lim = parseInt(limit, 10) || 50;
+    const paginated = rows.slice((p - 1) * lim, p * lim);
 
-    const result = await db(req).query(
-      `SELECT * FROM jewellers ${whereClause} ORDER BY created_at DESC LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`,
-      [...params, limit, offset]
-    );
-
-    res.json({
-      data: result.rows,
-      total: parseInt(countResult.rows[0].count),
-      page: parseInt(page),
-      limit: parseInt(limit),
-    });
-  } catch (err) { next(err); }
+    res.json({ data: paginated, total, page: p, limit: lim });
+  } catch (err) {
+    next(err);
+  }
 };
 
 export const getJewellerById = async (req, res, next) => {
   try {
-    const result = await db(req).query('SELECT * FROM jewellers WHERE id = $1', [req.params.id]);
-    if (!result.rows.length) return res.status(404).json({ error: 'Jeweller not found' });
-    res.json(result.rows[0]);
-  } catch (err) { next(err); }
+    const snap = await tenantCol('jewellers').doc(String(req.params.id)).get();
+    if (!snap.exists) return res.status(404).json({ error: 'Jeweller not found' });
+    res.json({ id: snap.data().id ?? snap.id, ...snap.data() });
+  } catch (err) {
+    next(err);
+  }
 };
 
 export const createJeweller = async (req, res, next) => {
@@ -60,20 +51,43 @@ export const createJeweller = async (req, res, next) => {
       return res.status(400).json({ error: 'name, owner_name, phone and bis_license are required' });
     }
 
-    const result = await db(req).query(
-      `INSERT INTO jewellers 
-        (name, owner_name, phone, email, address, city, state, pincode,
-         bis_license, license_expiry, category, gstin, pan_number, aadhar,
-         bank_name, account_number, ifsc, notes, status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
-       RETURNING *`,
-      [name, owner_name, phone, email, address, city, state || 'Rajasthan', pincode,
-       bis_license, license_expiry || null, category || 'Gold', gstin, pan_number, aadhar,
-       bank_name, account_number, ifsc, notes, status || 'Active']
-    );
-    res.status(201).json(result.rows[0]);
+    const dup = await tenantCol('jewellers').where('bis_license', '==', bis_license).limit(1).get();
+    if (!dup.empty) {
+      return res.status(409).json({ error: 'BIS License number already exists' });
+    }
+
+    const id = await nextId('jewellers');
+    const now = new Date().toISOString();
+    const docData = {
+      id,
+      tenant_id: getTenantId(),
+      name,
+      owner_name,
+      phone,
+      email: email || '',
+      address: address || '',
+      city: city || '',
+      state: state || 'Rajasthan',
+      pincode: pincode || '',
+      bis_license,
+      license_expiry: license_expiry || null,
+      category: category || 'Gold',
+      gstin: gstin || '',
+      pan_number: pan_number || '',
+      aadhar: aadhar || '',
+      bank_name: bank_name || '',
+      account_number: account_number || '',
+      ifsc: ifsc || '',
+      notes: notes || '',
+      status: status || 'Active',
+      huid_issued: 0,
+      created_at: now,
+      updated_at: now,
+    };
+
+    await tenantCol('jewellers').doc(String(id)).set(docData);
+    res.status(201).json(docData);
   } catch (err) {
-    if (err.code === '23505') return res.status(409).json({ error: 'BIS License number already exists' });
     next(err);
   }
 };
@@ -86,40 +100,54 @@ export const updateJeweller = async (req, res, next) => {
       bank_name, account_number, ifsc, notes, status
     } = req.body;
 
-    const result = await db(req).query(
-      `UPDATE jewellers SET
-        name=$1, owner_name=$2, phone=$3, email=$4, address=$5, city=$6, state=$7, pincode=$8,
-        bis_license=$9, license_expiry=$10, category=$11, gstin=$12, pan_number=$13, aadhar=$14,
-        bank_name=$15, account_number=$16, ifsc=$17, notes=$18, status=$19, updated_at=NOW()
-       WHERE id=$20 RETURNING *`,
-      [name, owner_name, phone, email, address, city, state, pincode,
-       bis_license, license_expiry || null, category, gstin, pan_number, aadhar,
-       bank_name, account_number, ifsc, notes, status, req.params.id]
-    );
-    if (!result.rows.length) return res.status(404).json({ error: 'Jeweller not found' });
-    res.json(result.rows[0]);
-  } catch (err) { next(err); }
+    const ref = tenantCol('jewellers').doc(String(req.params.id));
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Jeweller not found' });
+
+    const updates = {
+      name, owner_name, phone, email, address, city, state, pincode,
+      bis_license, license_expiry: license_expiry || null, category, gstin, pan_number, aadhar,
+      bank_name, account_number, ifsc, notes, status,
+      updated_at: new Date().toISOString(),
+    };
+    await ref.update(updates);
+    res.json({ ...snap.data(), ...updates });
+  } catch (err) {
+    next(err);
+  }
 };
 
 export const deleteJeweller = async (req, res, next) => {
   try {
-    const result = await db(req).query('DELETE FROM jewellers WHERE id = $1 RETURNING id', [req.params.id]);
-    if (!result.rows.length) return res.status(404).json({ error: 'Jeweller not found' });
-    res.json({ success: true, id: result.rows[0].id });
-  } catch (err) { next(err); }
+    const ref = tenantCol('jewellers').doc(String(req.params.id));
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Jeweller not found' });
+    await ref.delete();
+    res.json({ success: true, id: snap.data().id ?? req.params.id });
+  } catch (err) {
+    next(err);
+  }
 };
 
 export const getJewellersStats = async (_req, res, next) => {
   try {
-    const result = await db(req).query(`
-      SELECT
-        COUNT(*) FILTER (WHERE status = 'Active') AS active,
-        COUNT(*) FILTER (WHERE status = 'Expiring') AS expiring,
-        COUNT(*) FILTER (WHERE status = 'Inactive') AS inactive,
-        COUNT(*) AS total,
-        SUM(huid_issued) AS total_huid
-      FROM jewellers
-    `);
-    res.json(result.rows[0]);
-  } catch (err) { next(err); }
+    const snap = await tenantCol('jewellers').get();
+    const rows = docsToRows(snap);
+    let active = 0, expiring = 0, inactive = 0, total_huid = 0;
+    for (const r of rows) {
+      if (r.status === 'Active') active++;
+      else if (r.status === 'Expiring') expiring++;
+      else if (r.status === 'Inactive') inactive++;
+      total_huid += Number(r.huid_issued) || 0;
+    }
+    res.json({
+      active,
+      expiring,
+      inactive,
+      total: rows.length,
+      total_huid,
+    });
+  } catch (err) {
+    next(err);
+  }
 };

@@ -1,4 +1,25 @@
-import { pool } from '../db.js';
+import { tenantCol, docsToRows } from '../db.js';
+
+function toDateKey(val) {
+  if (!val) return '';
+  if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val)) return val;
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toISOString().split('T')[0];
+}
+
+function inRange(val, from, to) {
+  const k = toDateKey(val);
+  if (!k) return false;
+  return k >= from && k <= to;
+}
+
+function formatTimeLabel(val) {
+  if (!val) return '';
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: true });
+}
 
 export const getDashboardStats = async (req, res, next) => {
   try {
@@ -7,134 +28,231 @@ export const getDashboardStats = async (req, res, next) => {
     const today = from ? from : '2000-01-01';
     const toDate = to ? to : (from ? from : '2100-01-01');
 
-    const [jewellers, laser, xrf, soldering, fire, exchange, workflow, master_command] = await Promise.all([
-      pool.query(`
-        SELECT
-          COUNT(*) AS total,
-          0 AS active,
-          0 AS expiring
-        FROM jewellers
-      `),
-      pool.query(`
-        SELECT
-          COUNT(*) FILTER (WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2) AS today_jobs,
-          COALESCE(SUM(pieces) FILTER (WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2), 0) AS today_pieces,
-          COUNT(*) FILTER (WHERE status='Pending') AS pending,
-          COALESCE(SUM(charges) FILTER (WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2), 0) AS today_revenue
-        FROM laser_jobs
-      `, [today, toDate]),
-      pool.query(`
-        SELECT
-          COUNT(*) FILTER (WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2) AS today_tests,
-          COUNT(*) FILTER (WHERE result='Pass') AS pass_count,
-          COUNT(*) FILTER (WHERE result='Fail') AS fail_count,
-          COALESCE(SUM(charges) FILTER (WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2), 0) AS today_revenue
-        FROM xrf_tests
-      `, [today, toDate]),
-      pool.query(`
-        SELECT
-          COUNT(*) FILTER (WHERE status='In Progress') AS active,
-          COUNT(*) FILTER (WHERE status='Pending') AS pending,
-          COALESCE(SUM(charges) FILTER (WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2), 0) AS today_revenue
-        FROM soldering_jobs
-      `, [today, toDate]),
-      pool.query(`
-        SELECT
-          COUNT(*) FILTER (WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2) AS today_assays,
-          COUNT(*) FILTER (WHERE result='Pass') AS pass_count,
-          COALESCE(SUM(charges) FILTER (WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2), 0) AS today_revenue
-        FROM fire_assays
-      `, [today, toDate]),
-      pool.query(`
-        SELECT
-          COUNT(*) FILTER (WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2) AS today_txns,
-          COALESCE(SUM(total_value) FILTER (WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2), 0) AS today_value,
-          COALESCE(SUM(total_value) FILTER (WHERE exchange_type='Buy'), 0) AS total_buy,
-          COALESCE(SUM(total_value) FILTER (WHERE exchange_type='Sell'), 0) AS total_sell
-        FROM gold_exchanges
-      `, [today, toDate]),
-      pool.query(`
-        SELECT
-          COUNT(*) FILTER (WHERE status='Intake') AS intake,
-          COUNT(*) FILTER (WHERE status='Weighing') AS weighing,
-          COUNT(*) FILTER (WHERE status='Imaging') AS imaging,
-          COUNT(*) FILTER (WHERE status='In XRF') AS xrf,
-          COUNT(*) FILTER (WHERE status='Pending HUID' OR status='HUID Tagged') AS huid,
-          COUNT(*) FILTER (WHERE status='Delivered') AS delivery
-        FROM article_tracking
-      `),
-      pool.query(`
-        SELECT
-          (SELECT COUNT(*) FROM article_tracking WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2) as intake_today,
-          (SELECT COUNT(*) FROM xrf_tests WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2) as xrf_today,
-          (SELECT COUNT(*) FROM laser_jobs WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2) as laser_today,
-          (SELECT COUNT(*) FROM soldering_jobs WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2) as soldering_today,
-          (SELECT COUNT(*) FROM fire_assays WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2) as fire_today,
-          (SELECT COUNT(*) FROM gold_exchanges WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2) as exchange_today,
-          
-          (SELECT COUNT(*) FROM article_tracking WHERE status IN ('HUID Tagged', 'Delivered', 'Completed') AND DATE(updated_at) >= $1 AND DATE(updated_at) <= $2) as huid_completed,
-          (SELECT COUNT(*) FROM article_tracking WHERE status = 'Rejected' AND DATE(updated_at) >= $1 AND DATE(updated_at) <= $2) as huid_rejected,
-          (SELECT COUNT(*) FROM xrf_tests WHERE result = 'Pass' AND DATE(updated_at) >= $1 AND DATE(updated_at) <= $2) as xrf_completed,
-          (SELECT COUNT(*) FROM laser_jobs WHERE status = 'Completed' AND DATE(updated_at) >= $1 AND DATE(updated_at) <= $2) as laser_completed,
-          (SELECT COUNT(*) FROM soldering_jobs WHERE status = 'Completed' AND DATE(updated_at) >= $1 AND DATE(updated_at) <= $2) as soldering_completed,
-          (SELECT COUNT(*) FROM fire_assays WHERE result = 'Pass' AND DATE(updated_at) >= $1 AND DATE(updated_at) <= $2) as fire_completed,
-          (SELECT COUNT(*) FROM gold_exchanges WHERE status = 'Completed' AND DATE(updated_at) >= $1 AND DATE(updated_at) <= $2) as exchange_completed
-      `, [today, toDate])
+    const [jSnap, lSnap, xSnap, sSnap, fSnap, gSnap, aSnap] = await Promise.all([
+      tenantCol('jewellers').get(),
+      tenantCol('laser_jobs').get(),
+      tenantCol('xrf_tests').get(),
+      tenantCol('soldering_jobs').get(),
+      tenantCol('fire_assays').get(),
+      tenantCol('gold_exchanges').get(),
+      tenantCol('article_tracking').get(),
     ]);
 
-    const totalRevenue =
-      parseFloat(laser.rows[0].today_revenue) +
-      parseFloat(xrf.rows[0].today_revenue) +
-      parseFloat(soldering.rows[0].today_revenue) +
-      parseFloat(fire.rows[0].today_revenue);
+    const jewellersRows = docsToRows(jSnap);
+    const laserRows = docsToRows(lSnap);
+    const xrfRows = docsToRows(xSnap);
+    const solderingRows = docsToRows(sSnap);
+    const fireRows = docsToRows(fSnap);
+    const exchangeRows = docsToRows(gSnap);
+    const articleRows = docsToRows(aSnap);
+
+    const laser = {
+      today_jobs: laserRows.filter(r => inRange(r.created_at, today, toDate)).length,
+      today_pieces: laserRows.filter(r => inRange(r.created_at, today, toDate)).reduce((s, r) => s + (Number(r.pieces) || 0), 0),
+      pending: laserRows.filter(r => r.status === 'Pending').length,
+      today_revenue: laserRows.filter(r => inRange(r.created_at, today, toDate)).reduce((s, r) => s + (Number(r.charges) || 0), 0),
+    };
+
+    const xrf = {
+      today_tests: xrfRows.filter(r => inRange(r.created_at, today, toDate)).length,
+      pass_count: xrfRows.filter(r => r.result === 'Pass').length,
+      fail_count: xrfRows.filter(r => r.result === 'Fail').length,
+      today_revenue: xrfRows.filter(r => inRange(r.created_at, today, toDate)).reduce((s, r) => s + (Number(r.charges) || 0), 0),
+    };
+
+    const soldering = {
+      active: solderingRows.filter(r => r.status === 'In Progress').length,
+      pending: solderingRows.filter(r => r.status === 'Pending').length,
+      today_revenue: solderingRows.filter(r => inRange(r.created_at, today, toDate)).reduce((s, r) => s + (Number(r.charges) || 0), 0),
+    };
+
+    const fire = {
+      today_assays: fireRows.filter(r => inRange(r.created_at, today, toDate)).length,
+      pass_count: fireRows.filter(r => r.result === 'Pass').length,
+      today_revenue: fireRows.filter(r => inRange(r.created_at, today, toDate)).reduce((s, r) => s + (Number(r.charges) || 0), 0),
+    };
+
+    const exchange = {
+      today_txns: exchangeRows.filter(r => inRange(r.created_at, today, toDate)).length,
+      today_value: exchangeRows.filter(r => inRange(r.created_at, today, toDate)).reduce((s, r) => s + (Number(r.total_value) || 0), 0),
+      total_buy: exchangeRows.filter(r => r.exchange_type === 'Buy').reduce((s, r) => s + (Number(r.total_value) || 0), 0),
+      total_sell: exchangeRows.filter(r => r.exchange_type === 'Sell').reduce((s, r) => s + (Number(r.total_value) || 0), 0),
+    };
+
+    const workflow = {
+      intake: articleRows.filter(r => r.status === 'Intake').length,
+      weighing: articleRows.filter(r => r.status === 'Weighing').length,
+      imaging: articleRows.filter(r => r.status === 'Imaging').length,
+      xrf: articleRows.filter(r => r.status === 'In XRF').length,
+      huid: articleRows.filter(r => r.status === 'Pending HUID' || r.status === 'HUID Tagged').length,
+      delivery: articleRows.filter(r => r.status === 'Delivered').length,
+    };
+
+    const master_command = {
+      intake_today: articleRows.filter(r => inRange(r.created_at, today, toDate)).length,
+      xrf_today: xrf.today_tests,
+      laser_today: laser.today_jobs,
+      soldering_today: solderingRows.filter(r => inRange(r.created_at, today, toDate)).length,
+      fire_today: fire.today_assays,
+      exchange_today: exchange.today_txns,
+      huid_completed: articleRows.filter(r => ['HUID Tagged', 'Delivered', 'Completed'].includes(r.status) && inRange(r.updated_at || r.created_at, today, toDate)).length,
+      huid_rejected: articleRows.filter(r => r.status === 'Rejected' && inRange(r.updated_at || r.created_at, today, toDate)).length,
+      xrf_completed: xrfRows.filter(r => r.result === 'Pass' && inRange(r.updated_at || r.created_at, today, toDate)).length,
+      laser_completed: laserRows.filter(r => r.status === 'Completed' && inRange(r.updated_at || r.created_at, today, toDate)).length,
+      soldering_completed: solderingRows.filter(r => r.status === 'Completed' && inRange(r.updated_at || r.created_at, today, toDate)).length,
+      fire_completed: fireRows.filter(r => r.result === 'Pass' && inRange(r.updated_at || r.created_at, today, toDate)).length,
+      exchange_completed: exchangeRows.filter(r => r.status === 'Completed' && inRange(r.updated_at || r.created_at, today, toDate)).length,
+    };
+
+    const totalRevenue = laser.today_revenue + xrf.today_revenue + soldering.today_revenue + fire.today_revenue;
 
     res.json({
-      jewellers: jewellers.rows[0],
-      laser: laser.rows[0],
-      xrf: xrf.rows[0],
-      soldering: soldering.rows[0],
-      fire: fire.rows[0],
-      exchange: exchange.rows[0],
-      workflow: workflow.rows[0],
-      master_command: master_command.rows[0],
+      jewellers: { total: jewellersRows.length, active: 0, expiring: 0 },
+      laser,
+      xrf,
+      soldering,
+      fire,
+      exchange,
+      workflow,
+      master_command,
       today_revenue: totalRevenue,
     });
-  } catch (err) { next(err); }
+  } catch (err) {
+    next(err);
+  }
 };
 
 export const getMonthlyRevenue = async (_req, res, next) => {
   try {
-    const r = await pool.query(`
-      SELECT
-        TO_CHAR(month_date, 'Mon') AS month,
-        EXTRACT(MONTH FROM month_date) AS month_num,
-        COALESCE(SUM(laser_rev + xrf_rev + sol_rev + fire_rev), 0) AS total
-      FROM (
-        SELECT generate_series(
-          DATE_TRUNC('year', NOW()),
-          DATE_TRUNC('month', NOW()),
-          '1 month'::interval
-        ) AS month_date
-      ) months
-      LEFT JOIN (
-        SELECT
-          DATE_TRUNC('month', job_date) AS m,
-          SUM(charges) AS laser_rev,
-          0 AS xrf_rev, 0 AS sol_rev, 0 AS fire_rev
-        FROM laser_jobs GROUP BY m
-        UNION ALL
-        SELECT DATE_TRUNC('month', test_date), 0, SUM(charges), 0, 0 FROM xrf_tests GROUP BY 1
-        UNION ALL
-        SELECT DATE_TRUNC('month', job_date), 0, 0, SUM(charges), 0 FROM soldering_jobs GROUP BY 1
-        UNION ALL
-        SELECT DATE_TRUNC('month', assay_date), 0, 0, 0, SUM(charges) FROM fire_assays GROUP BY 1
-      ) revenue ON revenue.m = month_date
-      GROUP BY month_date
-      ORDER BY month_date
-    `);
-    res.json(r.rows);
-  } catch (err) { next(err); }
+    const [lSnap, xSnap, sSnap, fSnap] = await Promise.all([
+      tenantCol('laser_jobs').get(),
+      tenantCol('xrf_tests').get(),
+      tenantCol('soldering_jobs').get(),
+      tenantCol('fire_assays').get(),
+    ]);
+
+    const now = new Date();
+    const year = now.getFullYear();
+    const currentMonth = now.getMonth();
+    const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const totals = Array(currentMonth + 1).fill(0);
+
+    const addRows = (rows, dateField) => {
+      for (const r of rows) {
+        const d = new Date(r[dateField] || r.created_at);
+        if (!Number.isNaN(d.getTime()) && d.getFullYear() === year && d.getMonth() <= currentMonth) {
+          totals[d.getMonth()] += Number(r.charges) || 0;
+        }
+      }
+    };
+
+    addRows(docsToRows(lSnap), 'job_date');
+    addRows(docsToRows(xSnap), 'test_date');
+    addRows(docsToRows(sSnap), 'job_date');
+    addRows(docsToRows(fSnap), 'assay_date');
+
+    res.json(
+      totals.map((total, idx) => ({
+        month: monthNames[idx],
+        month_num: idx + 1,
+        total,
+      }))
+    );
+  } catch (err) {
+    next(err);
+  }
 };
+
+async function buildCombinedActivities(today, toDate) {
+  const [aSnap, oSnap, lSnap, xSnap, sSnap, fSnap, gSnap] = await Promise.all([
+    tenantCol('article_tracking').get(),
+    tenantCol('orders').get(),
+    tenantCol('laser_jobs').get(),
+    tenantCol('xrf_tests').get(),
+    tenantCol('soldering_jobs').get(),
+    tenantCol('fire_assays').get(),
+    tenantCol('gold_exchanges').get(),
+  ]);
+
+  const orderMap = new Map(docsToRows(oSnap).map(o => [String(o.id), o]));
+  const items = [];
+
+  for (const a of docsToRows(aSnap)) {
+    if (!inRange(a.created_at, today, toDate)) continue;
+    const ord = orderMap.get(String(a.order_id));
+    items.push({
+      id: a.id,
+      type: 'Article Intake',
+      jeweller_name: ord?.customer_name || '',
+      detail: `${a.article_code} · ${a.article_type} · ${a.metal} · ${a.declared_purity || 'N/A'} · ${a.gross_weight ?? '?'}g`,
+      created_at: a.created_at,
+      status: a.status,
+    });
+  }
+
+  for (const r of docsToRows(lSnap)) {
+    if (!inRange(r.created_at, today, toDate)) continue;
+    items.push({
+      id: r.id,
+      type: 'Laser Cutting',
+      jeweller_name: r.jeweller_name || '',
+      detail: `${r.article_type} · ${r.material} · ${r.pieces} pcs`,
+      created_at: r.created_at,
+      status: r.status,
+    });
+  }
+
+  for (const r of docsToRows(xSnap)) {
+    if (!inRange(r.created_at, today, toDate)) continue;
+    items.push({
+      id: r.id,
+      type: 'XRF Test',
+      jeweller_name: r.jeweller_name || '',
+      detail: `${r.article_type} · ${r.tested_purity}% purity`,
+      created_at: r.created_at,
+      status: r.result,
+    });
+  }
+
+  for (const r of docsToRows(sSnap)) {
+    if (!inRange(r.created_at, today, toDate)) continue;
+    items.push({
+      id: r.id,
+      type: 'Soldering',
+      jeweller_name: r.jeweller_name || '',
+      detail: `${r.article_type} · ${r.issue || 'repair'}`,
+      created_at: r.created_at,
+      status: r.status,
+    });
+  }
+
+  for (const r of docsToRows(fSnap)) {
+    if (!inRange(r.created_at, today, toDate)) continue;
+    items.push({
+      id: r.id,
+      type: 'Fire Assay',
+      jeweller_name: r.jeweller_name || '',
+      detail: `${r.article_type} · ${r.final_purity ?? '?'}% purity`,
+      created_at: r.created_at,
+      status: r.result,
+    });
+  }
+
+  for (const r of docsToRows(gSnap)) {
+    if (!inRange(r.created_at, today, toDate)) continue;
+    items.push({
+      id: r.id,
+      type: 'Gold Exchange',
+      jeweller_name: r.jeweller_name || '',
+      detail: `${r.exchange_type} · ${r.net_weight ?? '?'}g · ₹${r.total_value ?? '?'}`,
+      created_at: r.created_at,
+      status: r.status,
+    });
+  }
+
+  items.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+  return items;
+}
 
 export const getActivityFeed = async (req, res, next) => {
   try {
@@ -142,102 +260,53 @@ export const getActivityFeed = async (req, res, next) => {
     const to = req.query.to;
     const today = from ? from : '2000-01-01';
     const toDate = to ? to : (from ? from : '2100-01-01');
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 50;
+    const page = parseInt(req.query.page, 10) || 1;
+    const limit = parseInt(req.query.limit, 10) || 50;
     const offset = (page - 1) * limit;
-    const search = req.query.search || '';
+    const search = (req.query.search || '').toLowerCase();
 
-    let searchFilter = '';
-    const params = [today, toDate];
-    let countParams = [today, toDate];
-    let idx = 3;
-
+    let combined = await buildCombinedActivities(today, toDate);
     if (search) {
-      searchFilter = `AND (jeweller_name ILIKE $${idx} OR detail ILIKE $${idx} OR type ILIKE $${idx})`;
-      params.push(`%${search}%`);
-      countParams.push(`%${search}%`);
-      idx++;
+      combined = combined.filter(
+        (item) =>
+          (item.jeweller_name || '').toLowerCase().includes(search) ||
+          (item.detail || '').toLowerCase().includes(search) ||
+          (item.type || '').toLowerCase().includes(search)
+      );
     }
 
-    const baseQuery = `
-      SELECT a.id, 'Article Intake' AS type, o.customer_name AS jeweller_name,
-             CONCAT(a.article_code, ' · ', a.article_type, ' · ', a.metal, ' · ', COALESCE(a.declared_purity, 'N/A'), ' · ', COALESCE(a.gross_weight::TEXT, '?'), 'g') AS detail,
-             a.created_at, a.status
-      FROM article_tracking a
-      LEFT JOIN orders o ON a.order_id = o.id
-      WHERE DATE(a.created_at) >= $1 AND DATE(a.created_at) <= $2
-      UNION ALL
-      SELECT id, 'Laser Cutting' AS type, jeweller_name, 
-             CONCAT(article_type, ' · ', material, ' · ', pieces, ' pcs') AS detail,
-             created_at, status
-      FROM laser_jobs
-      WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2
-      UNION ALL
-      SELECT id, 'XRF Test', jeweller_name,
-             CONCAT(article_type, ' · ', tested_purity, '% purity') AS detail,
-             created_at, result AS status
-      FROM xrf_tests
-      WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2
-      UNION ALL
-      SELECT id, 'Soldering', jeweller_name,
-             CONCAT(article_type, ' · ', COALESCE(issue, 'repair')), created_at, status
-      FROM soldering_jobs
-      WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2
-      UNION ALL
-      SELECT id, 'Fire Assay', jeweller_name,
-             CONCAT(article_type, ' · ', COALESCE(final_purity::TEXT, '?'), '% purity'), created_at, result AS status
-      FROM fire_assays
-      WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2
-      UNION ALL
-      SELECT id, 'Gold Exchange', jeweller_name,
-             CONCAT(exchange_type, ' · ', COALESCE(net_weight::TEXT, '?'), 'g · ₹', COALESCE(total_value::TEXT, '?')),
-             created_at, status
-      FROM gold_exchanges
-      WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2
-    `;
-
-    const countQuery = `
-      SELECT COUNT(*) FROM (${baseQuery}) AS combined 
-      WHERE 1=1 ${searchFilter}
-    `;
-
-    const dataQuery = `
-      SELECT * FROM (${baseQuery}) AS combined 
-      WHERE 1=1 ${searchFilter}
-      ORDER BY created_at DESC 
-      LIMIT $${idx} OFFSET $${idx + 1}
-    `;
-
-    params.push(limit, offset);
-
-    const countRes = await pool.query(countQuery, countParams);
-    const r = await pool.query(dataQuery, params);
-
-    res.json({ data: r.rows, total: parseInt(countRes.rows[0].count) });
-  } catch (err) { 
+    const total = combined.length;
+    const data = combined.slice(offset, offset + limit);
+    res.json({ data, total });
+  } catch (err) {
     console.error('getActivityFeed error:', err);
-    next(err); 
+    next(err);
   }
 };
+
+function activityTableForType(type) {
+  switch (type) {
+    case 'Article Intake': return { table: 'article_tracking', statusCol: 'status' };
+    case 'Laser Cutting': return { table: 'laser_jobs', statusCol: 'status' };
+    case 'XRF Test': return { table: 'xrf_tests', statusCol: 'result' };
+    case 'Soldering': return { table: 'soldering_jobs', statusCol: 'status' };
+    case 'Fire Assay': return { table: 'fire_assays', statusCol: 'result' };
+    case 'Gold Exchange': return { table: 'gold_exchanges', statusCol: 'status' };
+    default: return null;
+  }
+}
 
 export const deleteActivity = async (req, res, next) => {
   try {
     const { type, id } = req.params;
-    
-    let table;
-    switch(type) {
-      case 'Article Intake': table = 'article_tracking'; break;
-      case 'Laser Cutting': table = 'laser_jobs'; break;
-      case 'XRF Test': table = 'xrf_tests'; break;
-      case 'Soldering': table = 'soldering_jobs'; break;
-      case 'Fire Assay': table = 'fire_assays'; break;
-      case 'Gold Exchange': table = 'gold_exchanges'; break;
-      default: return res.status(400).json({ error: 'Invalid activity type' });
-    }
-    
-    await pool.query(`DELETE FROM ${table} WHERE id = $1`, [id]);
+    const meta = activityTableForType(type);
+    if (!meta) return res.status(400).json({ error: 'Invalid activity type' });
+
+    await tenantCol(meta.table).doc(String(id)).delete();
     res.json({ success: true, message: 'Activity deleted successfully' });
-  } catch (err) { next(err); }
+  } catch (err) {
+    next(err);
+  }
 };
 
 export const getDailyReportStats = async (req, res, next) => {
@@ -247,120 +316,100 @@ export const getDailyReportStats = async (req, res, next) => {
     const today = from ? from : '2000-01-01';
     const toDate = to ? to : (from ? from : '2100-01-01');
 
-    const [stats, weekly, purity] = await Promise.all([
-      pool.query(`
-        SELECT 
-          (SELECT COUNT(*) FROM article_tracking WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2) as articles_received,
-          (SELECT COUNT(*) FROM article_tracking WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2 AND (huid IS NOT NULL OR status = 'HUID Tagged')) as huid_tagged,
-          (SELECT COALESCE(SUM(gross_weight), 0) FROM article_tracking WHERE metal ILIKE 'Gold' AND DATE(created_at) >= $1 AND DATE(created_at) <= $2) as gold_received,
-          (SELECT COALESCE(SUM(gross_weight), 0) FROM article_tracking WHERE metal ILIKE 'Silver' AND DATE(created_at) >= $1 AND DATE(created_at) <= $2) as silver_received,
-          (SELECT COALESCE(SUM(grand_total), 0) FROM invoices WHERE DATE(invoice_date) >= $1 AND DATE(invoice_date) <= $2) as revenue,
-          (SELECT COUNT(*) FROM jewellers WHERE DATE(created_at) = CURRENT_DATE - INTERVAL '1 day') as jewellers_yesterday,
-          (SELECT COUNT(*) FROM laser_jobs WHERE status='Completed' AND DATE(job_date) >= $1 AND DATE(job_date) <= $2) as laser_completed,
-          (SELECT COUNT(*) FROM xrf_tests WHERE DATE(test_date) >= $1 AND DATE(test_date) <= $2) as xrf_assaying,
-          (SELECT COALESCE(SUM(net_weight), 0) FROM article_tracking WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2) as net_weight_today,
-          (SELECT COUNT(*) FROM soldering_jobs WHERE DATE(job_date) >= $1 AND DATE(job_date) <= $2) as soldering_today,
-          (SELECT COALESCE(ROUND(EXTRACT(EPOCH FROM AVG(updated_at - created_at))/60), 24) FROM article_tracking WHERE status != 'Pending' AND updated_at IS NOT NULL AND DATE(created_at) >= $1 AND DATE(created_at) <= $2) as avg_turnaround
-      `, [today, toDate]),
-      
-      pool.query(`
-        SELECT 
-          TO_CHAR(DATE(created_at), 'Dy') as day, 
-          COALESCE(SUM(CASE WHEN metal ILIKE 'Gold' THEN gross_weight ELSE 0 END), 0) as gold_weight,
-          COALESCE(SUM(CASE WHEN metal ILIKE 'Silver' THEN gross_weight ELSE 0 END), 0) as silver_weight
-        FROM article_tracking 
-        WHERE created_at >= CURRENT_DATE - INTERVAL '6 days' 
-        GROUP BY DATE(created_at) 
-        ORDER BY DATE(created_at)
-      `),
-
-      pool.query(`
-        SELECT 
-          COALESCE(declared_purity, 'Unknown') as label, 
-          COUNT(*) as count 
-        FROM article_tracking 
-        WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2
-        GROUP BY COALESCE(declared_purity, 'Unknown')
-      `, [today, toDate])
+    const [aSnap, invSnap, jSnap, lSnap, xSnap, sSnap] = await Promise.all([
+      tenantCol('article_tracking').get(),
+      tenantCol('invoices').get(),
+      tenantCol('jewellers').get(),
+      tenantCol('laser_jobs').get(),
+      tenantCol('xrf_tests').get(),
+      tenantCol('soldering_jobs').get(),
     ]);
 
-    const recentActivity = await pool.query(`
-      SELECT a.id, 'Article Intake' as service, o.customer_name as customer, 
-             CONCAT(a.article_code, ' - ', a.article_type, ' - ', a.metal, ' - ', COALESCE(a.declared_purity, 'N/A'), ' - ', COALESCE(a.gross_weight::TEXT, '0'), 'g') as details, 
-             TO_CHAR(a.created_at, 'DD Mon, hh:mi am') as time, a.status, a.created_at 
-      FROM article_tracking a
-      LEFT JOIN orders o ON a.order_id = o.id
-      WHERE DATE(a.created_at) >= $1 AND DATE(a.created_at) <= $2
-      
-      UNION ALL
-      
-      SELECT id, 'XRF Test' as service, jeweller_name as customer, 
-             CONCAT(article_type, ' - ', tested_purity, '% purity') as details, 
-             TO_CHAR(created_at, 'DD Mon, hh:mi am') as time, result as status, created_at 
-      FROM xrf_tests
-      WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2
-      
-      UNION ALL
-      
-      SELECT id, 'Laser Cutting' as service, jeweller_name as customer, 
-             CONCAT(article_type, ' - ', material, ' - ', pieces, ' pcs') as details, 
-             TO_CHAR(created_at, 'DD Mon, hh:mi am') as time, status, created_at 
-      FROM laser_jobs
-      WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2
-      
-      UNION ALL
-      
-      SELECT id, 'Soldering' as service, jeweller_name as customer, 
-             CONCAT(article_type, ' - ', COALESCE(issue, 'repair')) as details, 
-             TO_CHAR(created_at, 'DD Mon, hh:mi am') as time, status, created_at 
-      FROM soldering_jobs
-      WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2
-      
-      UNION ALL
-      
-      SELECT id, 'Fire Assay' as service, jeweller_name as customer, 
-             CONCAT(article_type, ' - ', COALESCE(final_purity::TEXT, '?'), '% purity') as details, 
-             TO_CHAR(created_at, 'DD Mon, hh:mi am') as time, result as status, created_at 
-      FROM fire_assays
-      WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2
-      
-      UNION ALL
-      
-      SELECT id, 'Gold Exchange' as service, jeweller_name as customer, 
-             CONCAT(exchange_type, ' - ', COALESCE(net_weight::TEXT, '?'), 'g - ₹', COALESCE(total_value::TEXT, '?')) as details, 
-             TO_CHAR(created_at, 'DD Mon, hh:mi am') as time, status, created_at 
-      FROM gold_exchanges
-      WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2
-      
-      ORDER BY created_at DESC
-      LIMIT 15
-    `, [today, toDate]);
+    const articles = docsToRows(aSnap);
+    const invoices = docsToRows(invSnap);
+    const jewellers = docsToRows(jSnap);
+    const lasers = docsToRows(lSnap);
+    const xrfs = docsToRows(xSnap);
+    const solderings = docsToRows(sSnap);
 
-    res.json({
-      stats: stats.rows[0],
-      weekly: weekly.rows,
-      purity: purity.rows,
-      recentActivity: recentActivity.rows
-    });
-  } catch (err) { next(err); }
+    const rangeArticles = articles.filter(a => inRange(a.created_at, today, toDate));
+    const yesterday = new Date(Date.now() - 86400000).toISOString().split('T')[0];
+
+    const completedWithDuration = rangeArticles.filter(a => a.status !== 'Pending' && a.updated_at && a.created_at);
+    let avgTurnaround = 24;
+    if (completedWithDuration.length > 0) {
+      const totalMins = completedWithDuration.reduce((sum, a) => {
+        return sum + Math.max(0, (new Date(a.updated_at) - new Date(a.created_at)) / 60000);
+      }, 0);
+      avgTurnaround = Math.round(totalMins / completedWithDuration.length);
+    }
+
+    const stats = {
+      articles_received: rangeArticles.length,
+      huid_tagged: rangeArticles.filter(a => a.huid || a.status === 'HUID Tagged').length,
+      gold_received: rangeArticles.filter(a => (a.metal || '').toLowerCase() === 'gold').reduce((s, a) => s + (Number(a.gross_weight) || 0), 0),
+      silver_received: rangeArticles.filter(a => (a.metal || '').toLowerCase() === 'silver').reduce((s, a) => s + (Number(a.gross_weight) || 0), 0),
+      revenue: invoices.filter(inv => inRange(inv.invoice_date || inv.created_at, today, toDate)).reduce((s, inv) => s + (Number(inv.grand_total) || 0), 0),
+      jewellers_yesterday: jewellers.filter(j => toDateKey(j.created_at) === yesterday).length,
+      laser_completed: lasers.filter(l => l.status === 'Completed' && inRange(l.job_date || l.created_at, today, toDate)).length,
+      xrf_assaying: xrfs.filter(x => inRange(x.test_date || x.created_at, today, toDate)).length,
+      net_weight_today: rangeArticles.reduce((s, a) => s + (Number(a.net_weight) || 0), 0),
+      soldering_today: solderings.filter(s => inRange(s.job_date || s.created_at, today, toDate)).length,
+      avg_turnaround: avgTurnaround,
+    };
+
+    const sixDaysAgo = new Date(Date.now() - 6 * 86400000).toISOString().split('T')[0];
+    const weeklyMap = new Map();
+    for (const a of articles) {
+      const dk = toDateKey(a.created_at);
+      if (!dk || dk < sixDaysAgo) continue;
+      if (!weeklyMap.has(dk)) {
+        const day = new Date(dk).toLocaleDateString('en-US', { weekday: 'short' });
+        weeklyMap.set(dk, { day, gold_weight: 0, silver_weight: 0 });
+      }
+      const entry = weeklyMap.get(dk);
+      if ((a.metal || '').toLowerCase() === 'gold') entry.gold_weight += Number(a.gross_weight) || 0;
+      if ((a.metal || '').toLowerCase() === 'silver') entry.silver_weight += Number(a.gross_weight) || 0;
+    }
+    const weekly = Array.from(weeklyMap.entries()).sort((a, b) => a[0].localeCompare(b[0])).map(([, v]) => v);
+
+    const purityMap = new Map();
+    for (const a of rangeArticles) {
+      const label = a.declared_purity || 'Unknown';
+      purityMap.set(label, (purityMap.get(label) || 0) + 1);
+    }
+    const purity = Array.from(purityMap.entries()).map(([label, count]) => ({ label, count }));
+
+    const combined = await buildCombinedActivities(today, toDate);
+    const recentActivity = combined.slice(0, 15).map((item) => ({
+      id: item.id,
+      service: item.type,
+      customer: item.jeweller_name,
+      details: item.detail.replace(/ · /g, ' - '),
+      time: formatTimeLabel(item.created_at),
+      status: item.status,
+      created_at: item.created_at,
+    }));
+
+    res.json({ stats, weekly, purity, recentActivity });
+  } catch (err) {
+    next(err);
+  }
 };
 
 export const updateActivityStatus = async (req, res, next) => {
   try {
     const { type, id } = req.params;
     const { status } = req.body;
-    let table;
-    let statusCol = 'status';
-    switch(type) {
-      case 'Article Intake': table = 'article_tracking'; break;
-      case 'Laser Cutting': table = 'laser_jobs'; break;
-      case 'XRF Test': table = 'xrf_tests'; statusCol = 'result'; break;
-      case 'Soldering': table = 'soldering_jobs'; break;
-      case 'Fire Assay': table = 'fire_assays'; statusCol = 'result'; break;
-      case 'Gold Exchange': table = 'gold_exchanges'; break;
-      default: return res.status(400).json({ error: 'Invalid type' });
-    }
-    await pool.query(`UPDATE ${table} SET ${statusCol} = $1, updated_at = NOW() WHERE id = $2`, [status, id]);
+    const meta = activityTableForType(type);
+    if (!meta) return res.status(400).json({ error: 'Invalid type' });
+
+    await tenantCol(meta.table).doc(String(id)).update({
+      [meta.statusCol]: status,
+      updated_at: new Date().toISOString(),
+    });
     res.json({ success: true });
-  } catch (err) { next(err); }
+  } catch (err) {
+    next(err);
+  }
 };

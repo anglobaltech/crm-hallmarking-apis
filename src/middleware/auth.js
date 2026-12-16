@@ -1,5 +1,5 @@
 import jwt from 'jsonwebtoken';
-import { pool, tenantStorage } from '../db.js';
+import { firestore, tenantStorage } from '../db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-jwt-key';
 
@@ -13,19 +13,22 @@ export const requireAuth = async (req, res, next) => {
     const token = authHeader.split(' ')[1];
     const decoded = jwt.verify(token, JWT_SECRET);
 
-    // Verify session/device limit
-    const deviceCheck = await pool.query(
-      'SELECT device_token FROM devices WHERE user_id = $1',
-      [decoded.userId]
-    );
+    if (!decoded.tenantId || !/^UID\d+$/.test(String(decoded.tenantId))) {
+      return res.status(401).json({ error: 'Session expired. Please log in again.' });
+    }
 
-    if (deviceCheck.rows.length > 0) {
-      if (deviceCheck.rows[0].device_token !== decoded.deviceToken) {
-        return res.status(403).json({ 
-          error: 'Session expired. You logged in on another device.',
-          code: 'MULTIPLE_DEVICES'
-        });
-      }
+    // Verify session/device limit
+    const deviceSnap = await firestore.collection('devices').doc(String(decoded.userId)).get();
+
+    if (!deviceSnap.exists) {
+      return res.status(401).json({ error: 'Session expired. Please log in again.' });
+    }
+
+    if (deviceSnap.data().device_token !== decoded.deviceToken) {
+      return res.status(403).json({ 
+        error: 'Session expired. You logged in on another device.',
+        code: 'MULTIPLE_DEVICES'
+      });
     }
 
     // Pass user info to request
