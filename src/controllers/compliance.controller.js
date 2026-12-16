@@ -1,16 +1,15 @@
-import { pool } from '../db.js';
-const db = (req) => pool;
+import { tenantCol, docsToRows } from '../db.js';
 
 export const getComplianceDocs = async (req, res, next) => {
   try {
-    const result = await db(req).query('SELECT * FROM compliance_docs ORDER BY created_at DESC');
-    res.json({ data: result.rows });
+    const snap = await tenantCol('compliance_docs').orderBy('created_at', 'desc').get();
+    res.json({ data: docsToRows(snap) });
   } catch (err) { next(err); }
 };
 
 export const getCalibrationLogs = async (req, res, next) => {
   try {
-    const result = await db(req).query('SELECT * FROM calibration_logs ORDER BY created_at DESC');
-    res.json({ data: result.rows });
+    const snap = await tenantCol('calibration_logs').orderBy('created_at', 'desc').get();
+    res.json({ data: docsToRows(snap) });
   } catch (err) { next(err); }
 };

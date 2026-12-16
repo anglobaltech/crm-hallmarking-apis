@@ -17,6 +17,7 @@
     "dotenv": "^16.6.1",
     "express": "^4.22.2",
     "express-http-proxy": "^2.1.2",
+    "firebase-admin": "^14.6.0",
     "jsonwebtoken": "^9.0.3",
     "multer": "^2.2.0",
     "multer-storage-cloudinary": "^4.0.0",

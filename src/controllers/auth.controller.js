@@ -1,7 +1,7 @@
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import nodemailer from 'nodemailer';
-import { pool } from '../db.js';
+import { firestore, nextFormattedId } from '../db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-jwt-key';
 
@@ -80,11 +80,11 @@ export const resetPassword = async (req, res) => {
   if (!email || !newPassword) return res.status(400).json({ error: 'Email and new password required' });
   
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE email = $1', [email]);
-    if (userResult.rows.length === 0) return res.status(404).json({ error: 'User not found' });
+    const userSnap = await firestore.collection('users').where('email', '==', email).limit(1).get();
+    if (userSnap.empty) return res.status(404).json({ error: 'User not found' });
     
     const pinHash = await bcrypt.hash(newPassword, 10);
-    await pool.query('UPDATE users SET pin_hash = $1 WHERE email = $2', [pinHash, email]);
+    await userSnap.docs[0].ref.update({ pin_hash: pinHash });
     
     res.json({ message: 'Password reset successfully' });
   } catch (err) {
@@ -104,24 +104,39 @@ export const register = async (req, res) => {
       return res.status(400).json({ error: 'Missing required fields' });
     }
 
-    const tenantRes = await pool.query(
-      'INSERT INTO tenants (name, bis_licence, address, gst_number, logo_url) VALUES ($1, $2, $3, $4, $5) RETURNING id',
-      [centreName, bisLicence, address || '', gstNumber || '', logoUrl || '']
-    );
-    const tenantId = tenantRes.rows[0].id;
+    const existing = await firestore.collection('users').where('email', '==', email).limit(1).get();
+    if (!existing.empty) {
+      return res.status(400).json({ error: 'Email already exists' });
+    }
 
+    const tenantId = await nextFormattedId('tenants', 'UID');
+    const now = new Date().toISOString();
+    await firestore.collection('tenants').doc(String(tenantId)).set({
+      id: tenantId,
+      name: centreName,
+      bis_licence: bisLicence,
+      address: address || '',
+      gst_number: gstNumber || '',
+      logo_url: logoUrl || '',
+      created_at: now,
+    });
+
+    const userId = await nextFormattedId('users', 'UID');
     const pinHash = await bcrypt.hash(password, 10);
-    await pool.query(
-      'INSERT INTO users (tenant_id, name, role, pin_hash, email, mobile) VALUES ($1, $2, $3, $4, $5, $6)',
-      [tenantId, fullName, 'admin', pinHash, email, mobile]
-    );
+    await firestore.collection('users').doc(String(userId)).set({
+      id: userId,
+      tenant_id: tenantId,
+      name: fullName,
+      role: 'admin',
+      pin_hash: pinHash,
+      email,
+      mobile,
+      created_at: now,
+    });
 
     res.status(201).json({ message: 'Registration successful' });
   } catch (err) {
     console.error('Registration error:', err);
-    if (err.code === '23505') { // unique violation
-      return res.status(400).json({ error: 'Email already exists' });
-    }
     res.status(500).json({ error: 'Internal server error' });
   }
 };
@@ -134,20 +149,36 @@ export const login = async (req, res) => {
       return res.status(400).json({ error: 'Missing required fields (identifier, password, device_token)' });
     }
 
-    // 1. Find the user and tenant info (identifier can be email or centre name)
-    const userResult = await pool.query(
-      `SELECT u.*, t.name as tenant_name, t.bis_licence, t.bis_licence_expiry, t.address as tenant_address, t.logo_url, t.gst_number
-       FROM users u 
-       JOIN tenants t ON u.tenant_id::varchar = t.id::varchar 
-       WHERE u.email = $1 OR t.name = $1 LIMIT 1`,
-      [identifier]
-    );
+    // 1. Find user by email, or find tenant by name and look up its user
+    let userDoc = null;
+    const byEmail = await firestore.collection('users').where('email', '==', identifier).limit(1).get();
+    if (!byEmail.empty) {
+      userDoc = byEmail.docs[0];
+    } else {
+      const byTenant = await firestore.collection('tenants').where('name', '==', identifier).limit(1).get();
+      if (!byTenant.empty) {
+        const tId = byTenant.docs[0].data().id ?? byTenant.docs[0].id;
+        const byTenantUser = await firestore.collection('users').where('tenant_id', '==', tId).limit(1).get();
+        if (!byTenantUser.empty) {
+          userDoc = byTenantUser.docs[0];
+        }
+      }
+    }
 
-    if (userResult.rows.length === 0) {
+    if (!userDoc) {
       return res.status(401).json({ error: 'Invalid credentials' });
     }
 
-    const user = userResult.rows[0];
+    const user = userDoc.data();
+    const tenantSnap = await firestore.collection('tenants').doc(String(user.tenant_id)).get();
+    const tenant = tenantSnap.exists ? tenantSnap.data() : {};
+
+    user.tenant_name = tenant.name || '';
+    user.bis_licence = tenant.bis_licence || '';
+    user.bis_licence_expiry = tenant.bis_licence_expiry || null;
+    user.tenant_address = tenant.address || '';
+    user.logo_url = tenant.logo_url || '';
+    user.gst_number = tenant.gst_number || '';
 
     // 2. Verify Password (Support both hashed and plain for dummy data)
     let isMatch = false;
@@ -162,30 +193,11 @@ export const login = async (req, res) => {
     }
 
     // 3. Check active devices (Single Device Limit)
-    const deviceCheck = await pool.query(
-      'SELECT device_token FROM devices WHERE user_id = $1',
-      [user.id]
-    );
-
-    if (deviceCheck.rows.length > 0) {
-      const activeDevice = deviceCheck.rows[0].device_token;
-      if (activeDevice !== device_token) {
-        await pool.query(
-          'UPDATE devices SET device_token = $1, last_active = CURRENT_TIMESTAMP WHERE user_id = $2',
-          [device_token, user.id]
-        );
-      } else {
-        await pool.query(
-          'UPDATE devices SET last_active = CURRENT_TIMESTAMP WHERE user_id = $1',
-          [user.id]
-        );
-      }
-    } else {
-      await pool.query(
-        'INSERT INTO devices (user_id, device_token) VALUES ($1, $2)',
-        [user.id, device_token]
-      );
-    }
+    await firestore.collection('devices').doc(String(user.id)).set({
+      user_id: user.id,
+      device_token,
+      last_active: new Date().toISOString(),
+    }, { merge: true });
 
     // 4. Generate JWT
     const token = jwt.sign(
@@ -231,7 +243,7 @@ export const login = async (req, res) => {
 export const logout = async (req, res) => {
   try {
     const userId = req.user.id;
-    await pool.query('DELETE FROM devices WHERE user_id = $1', [userId]);
+    await firestore.collection('devices').doc(String(userId)).delete();
     res.json({ message: 'Logout successful' });
   } catch (err) {
     console.error('Logout error:', err);
@@ -245,8 +257,8 @@ export const getCurrentUser = async (req, res) => {
 
 export const getTenants = async (req, res) => {
   try {
-    const tenants = await pool.query('SELECT id, name FROM tenants ORDER BY id');
-    res.json(tenants.rows);
+    const snap = await firestore.collection('tenants').orderBy('id').get();
+    res.json(snap.docs.map(d => ({ id: d.data().id ?? d.id, name: d.data().name })));
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch tenants' });
   }
@@ -259,7 +271,7 @@ export const updateLicenceExpiry = async (req, res) => {
     if (!expiry_date) {
       return res.status(400).json({ error: 'expiry_date is required' });
     }
-    await pool.query('UPDATE tenants SET bis_licence_expiry = $1 WHERE id = $2', [expiry_date, tenantId]);
+    await firestore.collection('tenants').doc(String(tenantId)).update({ bis_licence_expiry: expiry_date });
     res.json({ message: 'Expiry date updated successfully', expiry_date });
   } catch (err) {
     console.error('Failed to update expiry date:', err);
@@ -272,20 +284,31 @@ export const getSettings = async (req, res) => {
     const userId = req.user.id;
     const tenantId = req.user.tenantId;
 
-    const result = await pool.query(`
-      SELECT 
-        u.name as full_name, u.email, u.mobile,
-        t.name as centre_name, t.bis_licence, t.address, t.gst_number, t.logo_url, t.bis_licence_expiry
-      FROM users u
-      JOIN tenants t ON u.tenant_id::varchar = t.id::varchar
-      WHERE u.id = $1 AND t.id = $2
-    `, [userId, tenantId]);
+    const [userSnap, tenantSnap] = await Promise.all([
+      firestore.collection('users').doc(String(userId)).get(),
+      firestore.collection('tenants').doc(String(tenantId)).get(),
+    ]);
 
-    if (result.rows.length === 0) {
+    if (!userSnap.exists || !tenantSnap.exists) {
       return res.status(404).json({ error: 'User/Tenant not found' });
     }
 
-    res.json({ profile: result.rows[0] });
+    const u = userSnap.data();
+    const t = tenantSnap.data();
+
+    res.json({
+      profile: {
+        full_name: u.name,
+        email: u.email,
+        mobile: u.mobile,
+        centre_name: t.name,
+        bis_licence: t.bis_licence,
+        address: t.address,
+        gst_number: t.gst_number,
+        logo_url: t.logo_url,
+        bis_licence_expiry: t.bis_licence_expiry || null,
+      },
+    });
   } catch (err) {
     console.error('getSettings error:', err);
     res.status(500).json({ error: 'Internal server error' });
@@ -298,24 +321,23 @@ export const updateSettings = async (req, res) => {
     const tenantId = req.user.tenantId;
     const { full_name, email, mobile, centre_name, bis_licence, address, gst_number, logo_url } = req.body;
 
-    await pool.query('BEGIN');
+    const batch = firestore.batch();
+    batch.update(firestore.collection('users').doc(String(userId)), {
+      name: full_name,
+      email,
+      mobile,
+    });
+    batch.update(firestore.collection('tenants').doc(String(tenantId)), {
+      name: centre_name,
+      bis_licence,
+      address: address || '',
+      gst_number: gst_number || '',
+      logo_url: logo_url || '',
+    });
+    await batch.commit();
 
-    await pool.query(`
-      UPDATE users 
-      SET name = $1, email = $2, mobile = $3 
-      WHERE id = $4 AND tenant_id::varchar = $5::varchar
-    `, [full_name, email, mobile, userId, tenantId]);
-
-    await pool.query(`
-      UPDATE tenants 
-      SET name = $1, bis_licence = $2, address = $3, gst_number = $4, logo_url = $5
-      WHERE id = $6
-    `, [centre_name, bis_licence, address || '', gst_number || '', logo_url || '', tenantId]);
-
-    await pool.query('COMMIT');
     res.json({ message: 'Settings updated successfully' });
   } catch (err) {
-    await pool.query('ROLLBACK');
     console.error('updateSettings error:', err);
     res.status(500).json({ error: 'Internal server error' });
   }
