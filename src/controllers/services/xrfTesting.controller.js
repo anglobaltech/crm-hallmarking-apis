@@ -1,53 +1,55 @@
-import { pool } from '../../db.js';
-const db = (req) => pool;
+import { tenantCol, nextId, docsToRows, getTenantId } from '../../db.js';
 
 export const getXrfTests = async (req, res, next) => {
   try {
     const { search = '', result: filterResult = 'All', date_from, date_to, page = 1, limit = 50 } = req.query;
-    const offset = (page - 1) * limit;
-    const params = [];
-    let idx = 1;
-    let where = 'WHERE 1=1';
+    const snap = await tenantCol('xrf_tests').orderBy('created_at', 'desc').get();
+    let rows = docsToRows(snap);
 
-    if (filterResult !== 'All') { where += ` AND result=$${idx++}`; params.push(filterResult); }
-    if (date_from) { where += ` AND test_date>=$${idx++}`; params.push(date_from); }
-    if (date_to) { where += ` AND test_date<=$${idx++}`; params.push(date_to); }
+    if (filterResult !== 'All') rows = rows.filter(r => r.result === filterResult);
+    if (date_from) rows = rows.filter(r => String(r.test_date || '').slice(0, 10) >= date_from);
+    if (date_to) rows = rows.filter(r => String(r.test_date || '').slice(0, 10) <= date_to);
     if (search) {
-      where += ` AND (jeweller_name ILIKE $${idx} OR sample_id ILIKE $${idx} OR id::text ILIKE $${idx})`;
-      params.push(`%${search}%`); idx++;
+      const sq = String(search).toLowerCase();
+      rows = rows.filter(r =>
+        (r.jeweller_name || '').toLowerCase().includes(sq) ||
+        (r.sample_id || '').toLowerCase().includes(sq) ||
+        String(r.id).toLowerCase().includes(sq)
+      );
     }
 
-    const countRes = await db(req).query(`SELECT COUNT(*) FROM xrf_tests ${where}`, params);
-    const dataRes = await db(req).query(
-      `SELECT * FROM xrf_tests ${where} ORDER BY created_at DESC LIMIT $${idx} OFFSET $${idx + 1}`,
-      [...params, limit, offset]
-    );
-
-    res.json({ data: dataRes.rows, total: parseInt(countRes.rows[0].count) });
+    const total = rows.length;
+    const p = parseInt(page, 10) || 1;
+    const lim = parseInt(limit, 10) || 50;
+    res.json({ data: rows.slice((p - 1) * lim, p * lim), total });
   } catch (err) { next(err); }
 };
 
 export const getXrfStats = async (_req, res, next) => {
   try {
-    const r = await db(req).query(`
-      SELECT
-        COUNT(*) FILTER (WHERE test_date = CURRENT_DATE) AS today_tests,
-        COUNT(*) FILTER (WHERE result = 'Pass') AS pass_count,
-        COUNT(*) FILTER (WHERE result = 'Fail') AS fail_count,
-        COUNT(*) AS total,
-        COALESCE(AVG(tested_purity),0)::NUMERIC(6,2) AS avg_purity,
-        COALESCE(SUM(charges) FILTER (WHERE test_date = CURRENT_DATE), 0) AS today_revenue
-      FROM xrf_tests
-    `);
-    res.json(r.rows[0]);
+    const snap = await tenantCol('xrf_tests').get();
+    const rows = docsToRows(snap);
+    const today = new Date().toISOString().split('T')[0];
+    const todayRows = rows.filter(r => String(r.test_date || r.created_at || '').slice(0, 10) === today);
+    const purities = rows.map(r => Number(r.tested_purity)).filter(n => !Number.isNaN(n) && n > 0);
+    const avg_purity = purities.length ? (purities.reduce((a, b) => a + b, 0) / purities.length).toFixed(2) : '0.00';
+
+    res.json({
+      today_tests: todayRows.length,
+      pass_count: rows.filter(r => r.result === 'Pass').length,
+      fail_count: rows.filter(r => r.result === 'Fail').length,
+      total: rows.length,
+      avg_purity,
+      today_revenue: todayRows.reduce((s, r) => s + (Number(r.charges) || 0), 0),
+    });
   } catch (err) { next(err); }
 };
 
 export const getXrfById = async (req, res, next) => {
   try {
-    const r = await db(req).query('SELECT * FROM xrf_tests WHERE id=$1', [req.params.id]);
-    if (!r.rows.length) return res.status(404).json({ error: 'Test not found' });
-    res.json(r.rows[0]);
+    const snap = await tenantCol('xrf_tests').doc(String(req.params.id)).get();
+    if (!snap.exists) return res.status(404).json({ error: 'Test not found' });
+    res.json({ id: snap.data().id ?? snap.id, ...snap.data() });
   } catch (err) { next(err); }
 };
 
@@ -64,20 +66,42 @@ export const createXrfTest = async (req, res, next) => {
       return res.status(400).json({ error: 'jeweller_name and article_type are required' });
     }
 
-    const r = await db(req).query(
-      `INSERT INTO xrf_tests
-        (test_date, sample_id, jeweller_name, jeweller_id, phone, bis_license, address,
-         article_type, huid, pieces, weight, declared_purity, machine,
-         gold_pct, silver_pct, copper_pct, zinc_pct, other_pct,
-         tested_purity, result, operator, charges, payment_mode, remarks, priority)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
-       RETURNING *`,
-      [test_date || 'NOW()', sample_id, jeweller_name, jeweller_id || null, phone, bis_license, address,
-       article_type, huid, pieces || 1, weight || null, declared_purity || null, machine || 'XRF Analyzer',
-       gold_pct || 0, silver_pct || 0, copper_pct || 0, zinc_pct || 0, other_pct || 0,
-       tested_purity || null, result || 'Pass', operator, charges || 0, payment_mode || 'Cash', remarks, priority || null]
-    );
-    res.status(201).json(r.rows[0]);
+    const id = await nextId('xrf_tests');
+    const now = new Date().toISOString();
+    const docData = {
+      id,
+      tenant_id: getTenantId(),
+      test_date: test_date || now.split('T')[0],
+      sample_id: sample_id || null,
+      jeweller_name,
+      jeweller_id: jeweller_id || null,
+      phone: phone || null,
+      bis_license: bis_license || null,
+      address: address || null,
+      article_type,
+      huid: huid || null,
+      pieces: pieces || 1,
+      weight: weight || null,
+      declared_purity: declared_purity || null,
+      machine: machine || 'XRF Analyzer',
+      gold_pct: gold_pct || 0,
+      silver_pct: silver_pct || 0,
+      copper_pct: copper_pct || 0,
+      zinc_pct: zinc_pct || 0,
+      other_pct: other_pct || 0,
+      tested_purity: tested_purity || null,
+      result: result || 'Pass',
+      operator: operator || null,
+      charges: charges || 0,
+      payment_mode: payment_mode || 'Cash',
+      remarks: remarks || null,
+      priority: priority || null,
+      created_at: now,
+      updated_at: now,
+    };
+
+    await tenantCol('xrf_tests').doc(String(id)).set(docData);
+    res.status(201).json(docData);
   } catch (err) { next(err); }
 };
 
@@ -90,28 +114,28 @@ export const updateXrfTest = async (req, res, next) => {
       tested_purity, result, operator, charges, payment_mode, remarks, priority
     } = req.body;
 
-    const r = await db(req).query(
-      `UPDATE xrf_tests SET
-        test_date=$1, sample_id=$2, jeweller_name=$3, jeweller_id=$4, phone=$5, bis_license=$6, address=$7,
-        article_type=$8, huid=$9, pieces=$10, weight=$11, declared_purity=$12, machine=$13,
-        gold_pct=$14, silver_pct=$15, copper_pct=$16, zinc_pct=$17, other_pct=$18,
-        tested_purity=$19, result=$20, operator=$21, charges=$22, payment_mode=$23, remarks=$24, priority=$25,
-        updated_at=NOW()
-       WHERE id=$26 RETURNING *`,
-      [test_date, sample_id, jeweller_name, jeweller_id || null, phone, bis_license, address,
-       article_type, huid, pieces, weight, declared_purity, machine,
-       gold_pct, silver_pct, copper_pct, zinc_pct, other_pct,
-       tested_purity, result, operator, charges, payment_mode, remarks, priority || null, req.params.id]
-    );
-    if (!r.rows.length) return res.status(404).json({ error: 'Test not found' });
-    res.json(r.rows[0]);
+    const ref = tenantCol('xrf_tests').doc(String(req.params.id));
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Test not found' });
+
+    const updates = {
+      test_date, sample_id, jeweller_name, jeweller_id: jeweller_id || null, phone, bis_license, address,
+      article_type, huid, pieces, weight, declared_purity, machine,
+      gold_pct, silver_pct, copper_pct, zinc_pct, other_pct,
+      tested_purity, result, operator, charges, payment_mode, remarks, priority: priority || null,
+      updated_at: new Date().toISOString(),
+    };
+    await ref.update(updates);
+    res.json({ ...snap.data(), ...updates });
   } catch (err) { next(err); }
 };
 
 export const deleteXrfTest = async (req, res, next) => {
   try {
-    const r = await db(req).query('DELETE FROM xrf_tests WHERE id=$1 RETURNING id', [req.params.id]);
-    if (!r.rows.length) return res.status(404).json({ error: 'Test not found' });
+    const ref = tenantCol('xrf_tests').doc(String(req.params.id));
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Test not found' });
+    await ref.delete();
     res.json({ success: true });
   } catch (err) { next(err); }
 };

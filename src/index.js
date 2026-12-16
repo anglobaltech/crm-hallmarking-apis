@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import { errorHandler } from './middleware/errorHandler.js';
-import { pool, checkDatabase } from './db.js';
+import { checkDatabase } from './db.js';
 
 import customerRoutes from './routes/customer.routes.js';
 import dashboardRoutes from './routes/dashboard.routes.js';
@@ -40,8 +40,8 @@ app.use('/api/operations', requireAuth, operationsRoutes);
 // Health Check
 app.get('/health', async (req, res) => {
   try {
-    const dbStatus = await pool.query('SELECT NOW()');
-    res.json({ ok: true, database: 'connected', service: 'hallmark-api', serverTime: dbStatus.rows[0].now });
+    const serverTime = await checkDatabase();
+    res.json({ ok: true, database: 'firestore-connected', service: 'hallmark-api', serverTime });
   } catch (error) {
     res.status(500).json({ ok: false, database: 'disconnected', error: error.message });
   }

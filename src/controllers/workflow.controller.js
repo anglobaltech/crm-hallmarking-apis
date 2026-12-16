@@ -1,167 +1,184 @@
-import { pool } from '../db.js';
+import { tenantCol, nextId, docsToRows, getTenantId } from '../db.js';
 
 // --- Orders / Intake ---
 export const createOrder = async (req, res, next) => {
   try {
     const { customer_name, customer_mobile, date_of_receipt, articles } = req.body;
-    
-    // Create order
+    const tenantId = getTenantId();
+    const orderId = await nextId('orders');
     const orderCode = 'ORD-2024-' + Math.floor(1000 + Math.random() * 9000);
-    const tenantId = req.user?.tenantId || 1; // Fallback to 1 if not provided by auth middleware
-    const orderRes = await pool.query(
-      `INSERT INTO orders (tenant_id, order_code, customer_name, customer_mobile, customer_id, receipt_date, total_articles, gstin, address, job_card, request_number, receipt_number) 
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
-      [tenantId, orderCode, customer_name, customer_mobile || null, req.body.customer_id || null, date_of_receipt || new Date(), articles ? articles.length : 1, req.body.gstin || null, req.body.address || null, req.body.job_card || null, req.body.request_number || null, req.body.receipt_number || null]
-    );
-    const order = orderRes.rows[0];
+    const now = new Date().toISOString();
 
-    // If articles array is provided, insert them
+    const order = {
+      id: orderId,
+      tenant_id: tenantId,
+      order_code: orderCode,
+      customer_name: customer_name || '',
+      customer_mobile: customer_mobile || null,
+      customer_id: req.body.customer_id || null,
+      receipt_date: date_of_receipt || now,
+      total_articles: articles ? articles.length : 1,
+      gstin: req.body.gstin || null,
+      address: req.body.address || null,
+      job_card: req.body.job_card || null,
+      request_number: req.body.request_number || null,
+      receipt_number: req.body.receipt_number || null,
+      created_at: now,
+    };
+
+    await tenantCol('orders').doc(String(orderId)).set(order);
+
     if (articles && Array.isArray(articles)) {
       for (const art of articles) {
+        const artId = await nextId('article_tracking');
         const artCode = 'ART-2024-' + Math.floor(1000 + Math.random() * 9000);
-        await pool.query(
-          `INSERT INTO article_tracking (tenant_id, article_code, order_id, article_type, metal, declared_purity, gross_weight, net_weight, quantity, remarks, status, priority)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'Intake', $11)`,
-          [
-            tenantId,
-            artCode, 
-            order.id, 
-            art.type || 'Unknown', 
-            art.metal || 'Gold', 
-            art.purity || null, 
-            art.gross_weight || null, 
-            art.net_weight || null, 
-            art.quantity || 1,
-            art.remarks || null,
-            art.priority || 'Normal'
-          ]
-        );
+        await tenantCol('article_tracking').doc(String(artId)).set({
+          id: artId,
+          tenant_id: tenantId,
+          article_code: artCode,
+          order_id: orderId,
+          article_type: art.type || 'Unknown',
+          metal: art.metal || 'Gold',
+          declared_purity: art.purity || null,
+          gross_weight: art.gross_weight || null,
+          net_weight: art.net_weight || null,
+          quantity: art.quantity || 1,
+          remarks: art.remarks || null,
+          status: 'Intake',
+          priority: art.priority || 'Normal',
+          created_at: now,
+          updated_at: now,
+        });
       }
     } else {
-      // Create a default article
+      const artId = await nextId('article_tracking');
       const artCode = 'ART-2024-' + Math.floor(1000 + Math.random() * 9000);
-      await pool.query(
-        `INSERT INTO article_tracking (tenant_id, article_code, order_id, article_type, metal, status) VALUES ($1, $2, $3, 'Unknown', 'Gold', 'Intake')`,
-        [tenantId, artCode, order.id]
-      );
+      await tenantCol('article_tracking').doc(String(artId)).set({
+        id: artId,
+        tenant_id: tenantId,
+        article_code: artCode,
+        order_id: orderId,
+        article_type: 'Unknown',
+        metal: 'Gold',
+        status: 'Intake',
+        created_at: now,
+        updated_at: now,
+      });
     }
-    
+
     res.status(201).json({ success: true, order });
-  } catch (err) { 
-    import('fs').then(fs => fs.writeFileSync('error.log', err.stack || err.message));
-    next(err); 
+  } catch (err) {
+    next(err);
   }
 };
 
 export const getOrders = async (req, res, next) => {
   try {
-    const result = await pool.query('SELECT * FROM orders ORDER BY created_at DESC');
-    res.json({ data: result.rows });
-  } catch (err) { next(err); }
+    const snap = await tenantCol('orders').orderBy('created_at', 'desc').get();
+    res.json({ data: docsToRows(snap) });
+  } catch (err) {
+    next(err);
+  }
 };
+
+function joinArticleWithOrderAndJeweller(art, orderMap, jewellerMap) {
+  const o = orderMap.get(String(art.order_id)) || {};
+  const j = o.customer_id ? (jewellerMap.get(String(o.customer_id)) || {}) : {};
+  return {
+    ...art,
+    customer_name: o.customer_name || '',
+    jeweller_name: o.customer_name || '',
+    phone: j.phone || o.customer_mobile || null,
+    bis_license: j.bis_license || o.customer_id || null,
+    gst_number: j.gst_number || o.gstin || null,
+    address: j.address || o.address || null,
+    job_card: o.job_card || null,
+    request_number: o.request_number || null,
+    receipt_number: o.receipt_number || null,
+  };
+}
 
 // --- Article Tracking ---
 export const getArticleById = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const result = await pool.query(`
-      SELECT 
-        a.*,
-        o.customer_name as jeweller_name,
-        COALESCE(j.phone, o.customer_mobile) as phone,
-        COALESCE(j.bis_license, o.customer_id) as bis_license,
-        COALESCE(j.gst_number, o.gstin) as gst_number,
-        COALESCE(j.address, o.address) as address,
-        o.job_card,
-        o.request_number,
-        o.receipt_number
-      FROM article_tracking a
-      LEFT JOIN orders o ON a.order_id = o.id
-      LEFT JOIN jewellers j ON o.customer_id::text = j.id::text
-      WHERE a.id = $1
-    `, [id]);
-    
-    if (result.rows.length === 0) return res.status(404).json({ error: 'Article not found' });
-    res.json(result.rows[0]);
-  } catch (err) { next(err); }
+    const artSnap = await tenantCol('article_tracking').doc(String(id)).get();
+    if (!artSnap.exists) return res.status(404).json({ error: 'Article not found' });
+
+    const art = { id: artSnap.data().id ?? artSnap.id, ...artSnap.data() };
+    const [oSnap, jSnap] = await Promise.all([
+      tenantCol('orders').get(),
+      tenantCol('jewellers').get(),
+    ]);
+    const orderMap = new Map(docsToRows(oSnap).map(o => [String(o.id), o]));
+    const jewellerMap = new Map(docsToRows(jSnap).map(j => [String(j.id), j]));
+
+    res.json(joinArticleWithOrderAndJeweller(art, orderMap, jewellerMap));
+  } catch (err) {
+    next(err);
+  }
 };
 
 export const getArticles = async (req, res, next) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 50;
+    const page = parseInt(req.query.page, 10) || 1;
+    const limit = parseInt(req.query.limit, 10) || 50;
     const offset = (page - 1) * limit;
-    const search = req.query.search || '';
+    const search = (req.query.search || '').toLowerCase();
 
-    let whereClause = 'WHERE 1=1';
-    const params = [];
-    let idx = 1;
+    const [aSnap, oSnap, jSnap] = await Promise.all([
+      tenantCol('article_tracking').orderBy('created_at', 'desc').get(),
+      tenantCol('orders').get(),
+      tenantCol('jewellers').get(),
+    ]);
+
+    const orderMap = new Map(docsToRows(oSnap).map(o => [String(o.id), o]));
+    const jewellerMap = new Map(docsToRows(jSnap).map(j => [String(j.id), j]));
+
+    let rows = docsToRows(aSnap).map(a => joinArticleWithOrderAndJeweller(a, orderMap, jewellerMap));
 
     if (search) {
-      whereClause += ` AND (o.customer_name ILIKE $${idx} OR a.id::text ILIKE $${idx} OR a.huid ILIKE $${idx} OR a.article_code ILIKE $${idx})`;
-      params.push(`%${search}%`);
-      idx++;
+      rows = rows.filter(
+        (r) =>
+          (r.customer_name || '').toLowerCase().includes(search) ||
+          String(r.id).toLowerCase().includes(search) ||
+          (r.huid || '').toLowerCase().includes(search) ||
+          (r.article_code || '').toLowerCase().includes(search)
+      );
     }
 
     if (req.query.huid_only === 'true') {
-      whereClause += ` AND a.huid IS NOT NULL AND a.huid != ''`;
+      rows = rows.filter(r => r.huid && String(r.huid).trim() !== '');
     }
 
-    const countRes = await pool.query(`
-      SELECT COUNT(*) FROM article_tracking a 
-      LEFT JOIN orders o ON a.order_id = o.id 
-      ${whereClause}
-    `, params);
-
-    const dataRes = await pool.query(`
-      SELECT 
-        a.*, 
-        o.customer_name,
-        COALESCE(j.phone, o.customer_mobile) as phone,
-        COALESCE(j.bis_license, o.customer_id) as bis_license,
-        COALESCE(j.gst_number, o.gstin) as gst_number,
-        COALESCE(j.address, o.address) as address,
-        o.job_card,
-        o.request_number,
-        o.receipt_number
-      FROM article_tracking a 
-      LEFT JOIN orders o ON a.order_id = o.id 
-      LEFT JOIN jewellers j ON o.customer_id::text = j.id::text
-      ${whereClause} 
-      ORDER BY a.created_at DESC 
-      LIMIT $${idx} OFFSET $${idx + 1}
-    `, [...params, limit, offset]);
-
-    res.json({ data: dataRes.rows, total: parseInt(countRes.rows[0].count) });
-  } catch (err) { next(err); }
+    res.json({ data: rows.slice(offset, offset + limit), total: rows.length });
+  } catch (err) {
+    next(err);
+  }
 };
 
 export const updateArticleStatus = async (req, res, next) => {
   try {
     const { id } = req.params;
     const { status, current_desk, gross_weight, huid, article_type, metal, declared_purity } = req.body;
+    const ref = tenantCol('article_tracking').doc(String(id));
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'Article not found' });
 
-    const updates = [];
-    const params = [];
-    let idx = 1;
+    const updates = { updated_at: new Date().toISOString() };
+    if (status) updates.status = status;
+    if (current_desk) updates.current_desk = current_desk;
+    if (gross_weight !== undefined) updates.gross_weight = gross_weight;
+    if (huid) updates.huid = huid;
+    if (article_type) updates.article_type = article_type;
+    if (metal) updates.metal = metal;
+    if (declared_purity) updates.declared_purity = declared_purity;
 
-    if (status) { updates.push(`status = $${idx++}`); params.push(status); }
-    if (current_desk) { updates.push(`current_desk = $${idx++}`); params.push(current_desk); }
-    if (gross_weight !== undefined) { updates.push(`gross_weight = $${idx++}`); params.push(gross_weight); }
-    if (huid) { updates.push(`huid = $${idx++}`); params.push(huid); }
-    if (article_type) { updates.push(`article_type = $${idx++}`); params.push(article_type); }
-    if (metal) { updates.push(`metal = $${idx++}`); params.push(metal); }
-    if (declared_purity) { updates.push(`declared_purity = $${idx++}`); params.push(declared_purity); }
-
-    updates.push(`updated_at = NOW()`);
-    params.push(id);
-
-    const result = await pool.query(
-      `UPDATE article_tracking SET ${updates.join(', ')} WHERE id = $${idx} RETURNING *`,
-      params
-    );
-    res.json({ success: true, article: result.rows[0] });
-  } catch (err) { next(err); }
+    await ref.update(updates);
+    res.json({ success: true, article: { ...snap.data(), ...updates } });
+  } catch (err) {
+    next(err);
+  }
 };
 
 export const updateArticle = async (req, res, next) => {
@@ -170,114 +187,120 @@ export const updateArticle = async (req, res, next) => {
     const {
       customer_name, phone, gst_number, bis_license, gstin, receipt_date, job_date, test_date,
       article_type, metal, declared_purity, gross_weight, net_weight,
-      quantity, remarks, status, huid, priority,
+      quantity, remarks, status, huid,
       address, job_card, request_number, receipt_number
     } = req.body;
 
-    const artRes = await pool.query('SELECT order_id FROM article_tracking WHERE id = $1', [id]);
-    if (!artRes.rows.length) {
+    const artRef = tenantCol('article_tracking').doc(String(id));
+    const artSnap = await artRef.get();
+    if (!artSnap.exists) {
       return res.status(404).json({ error: 'Article not found' });
     }
-    const orderId = artRes.rows[0].order_id;
+    const orderId = artSnap.data().order_id;
 
-    // Update order level fields
-    const oUpdates = [];
-    const oParams = [];
-    let oIdx = 1;
-    if (customer_name !== undefined) { oUpdates.push(`customer_name = $${oIdx++}`); oParams.push(customer_name); }
-    if (phone !== undefined) { oUpdates.push(`customer_mobile = $${oIdx++}`); oParams.push(phone); }
-    
+    const oUpdates = {};
+    if (customer_name !== undefined) oUpdates.customer_name = customer_name;
+    if (phone !== undefined) oUpdates.customer_mobile = phone;
     const finalGst = gst_number || bis_license || gstin;
-    if (finalGst !== undefined) { oUpdates.push(`customer_id = $${oIdx++}`); oParams.push(finalGst); }
-    
+    if (finalGst !== undefined) oUpdates.customer_id = finalGst;
     const finalDate = receipt_date || job_date || test_date;
-    if (finalDate !== undefined) { oUpdates.push(`receipt_date = $${oIdx++}`); oParams.push(finalDate); }
-    if (address !== undefined) { oUpdates.push(`address = $${oIdx++}`); oParams.push(address); }
-    if (job_card !== undefined) { oUpdates.push(`job_card = $${oIdx++}`); oParams.push(job_card); }
-    if (request_number !== undefined) { oUpdates.push(`request_number = $${oIdx++}`); oParams.push(request_number); }
-    if (receipt_number !== undefined) { oUpdates.push(`receipt_number = $${oIdx++}`); oParams.push(receipt_number); }
+    if (finalDate !== undefined) oUpdates.receipt_date = finalDate;
+    if (address !== undefined) oUpdates.address = address;
+    if (job_card !== undefined) oUpdates.job_card = job_card;
+    if (request_number !== undefined) oUpdates.request_number = request_number;
+    if (receipt_number !== undefined) oUpdates.receipt_number = receipt_number;
 
-    if (oUpdates.length > 0 && orderId) {
-      oParams.push(orderId);
-      await pool.query(`UPDATE orders SET ${oUpdates.join(', ')} WHERE id = $${oIdx}`, oParams);
+    if (Object.keys(oUpdates).length > 0 && orderId) {
+      await tenantCol('orders').doc(String(orderId)).set(oUpdates, { merge: true });
     }
 
-    const updates = [];
-    const params = [];
-    let idx = 1;
+    const updates = {};
+    if (article_type !== undefined) updates.article_type = article_type;
+    if (metal !== undefined) updates.metal = metal;
+    if (declared_purity !== undefined) updates.declared_purity = declared_purity;
+    if (gross_weight !== undefined) updates.gross_weight = gross_weight;
+    if (net_weight !== undefined) updates.net_weight = net_weight;
+    if (quantity !== undefined) updates.quantity = quantity;
+    if (remarks !== undefined) updates.remarks = remarks;
+    if (status !== undefined) updates.status = status;
+    if (huid !== undefined) updates.huid = huid;
 
-    if (article_type !== undefined) { updates.push(`article_type = $${idx++}`); params.push(article_type); }
-    if (metal !== undefined) { updates.push(`metal = $${idx++}`); params.push(metal); }
-    if (declared_purity !== undefined) { updates.push(`declared_purity = $${idx++}`); params.push(declared_purity); }
-    if (gross_weight !== undefined) { updates.push(`gross_weight = $${idx++}`); params.push(gross_weight); }
-    if (net_weight !== undefined) { updates.push(`net_weight = $${idx++}`); params.push(net_weight); }
-    if (quantity !== undefined) { updates.push(`quantity = $${idx++}`); params.push(quantity); }
-    if (remarks !== undefined) { updates.push(`remarks = $${idx++}`); params.push(remarks); }
-    if (status !== undefined) { updates.push(`status = $${idx++}`); params.push(status); }
-    if (huid !== undefined) { updates.push(`huid = $${idx++}`); params.push(huid); }
-    // Add priority to updates if it exists in schema? priority doesn't exist in article_tracking currently based on createOrder, so skip updating it to DB for article_tracking.
-
-    if (updates.length === 0) {
-      const updatedArticleRes = await pool.query('SELECT * FROM article_tracking WHERE id = $1', [id]);
-      return res.json({ success: true, article: updatedArticleRes.rows[0], message: 'Order fields updated' });
+    if (Object.keys(updates).length === 0) {
+      return res.json({ success: true, article: artSnap.data(), message: 'Order fields updated' });
     }
 
-    updates.push(`updated_at = NOW()`);
-    params.push(id);
-
-    const result = await pool.query(
-      `UPDATE article_tracking SET ${updates.join(', ')} WHERE id = $${idx} RETURNING *`,
-      params
-    );
-
-    res.json({ success: true, article: result.rows[0] });
-  } catch (err) { next(err); }
+    updates.updated_at = new Date().toISOString();
+    await artRef.update(updates);
+    res.json({ success: true, article: { ...artSnap.data(), ...updates } });
+  } catch (err) {
+    next(err);
+  }
 };
 
 export const deleteArticle = async (req, res, next) => {
   try {
-    const { id } = req.params;
-    await pool.query('DELETE FROM article_tracking WHERE id = $1', [id]);
+    await tenantCol('article_tracking').doc(String(req.params.id)).delete();
     res.json({ success: true });
-  } catch (err) { next(err); }
+  } catch (err) {
+    next(err);
+  }
 };
 
 // --- Billing & Discounts ---
 export const createBill = async (req, res, next) => {
   try {
     const { order_id, customer_name, hm_charges, test_charges, qty, discount_pct } = req.body;
-    
+    const id = await nextId('billing');
     const invoiceNo = 'INV-' + Math.floor(1000 + Math.random() * 9000);
-    const subtotal = (parseFloat(hm_charges) * parseInt(qty)) + (parseFloat(test_charges) * parseInt(qty));
+    const subtotal = (parseFloat(hm_charges) * parseInt(qty, 10)) + (parseFloat(test_charges) * parseInt(qty, 10));
     const discountAmt = subtotal * (parseFloat(discount_pct) / 100);
     const taxable = subtotal - discountAmt;
     const gst = taxable * 0.18;
     const total = taxable + gst;
 
-    const result = await pool.query(
-      `INSERT INTO billing (invoice_no, order_id, customer_name, hallmarking_charges, testing_charges, quantity, discount_pct, discount_amt, subtotal, taxable_amount, gst_amount, total_amount)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
-      [invoiceNo, order_id || null, customer_name, hm_charges, test_charges, qty, discount_pct, discountAmt, subtotal, taxable, gst, total]
-    );
-    res.status(201).json({ success: true, bill: result.rows[0] });
-  } catch (err) { next(err); }
+    const bill = {
+      id,
+      tenant_id: getTenantId(),
+      invoice_no: invoiceNo,
+      order_id: order_id || null,
+      customer_name,
+      hallmarking_charges: hm_charges,
+      testing_charges: test_charges,
+      quantity: qty,
+      discount_pct,
+      discount_amt: discountAmt,
+      subtotal,
+      taxable_amount: taxable,
+      gst_amount: gst,
+      total_amount: total,
+      created_at: new Date().toISOString(),
+    };
+    await tenantCol('billing').doc(String(id)).set(bill);
+    res.status(201).json({ success: true, bill });
+  } catch (err) {
+    next(err);
+  }
 };
 
 export const getBills = async (req, res, next) => {
   try {
-    const result = await pool.query('SELECT * FROM billing ORDER BY created_at DESC');
-    res.json({ data: result.rows });
-  } catch (err) { next(err); }
+    const snap = await tenantCol('billing').orderBy('created_at', 'desc').get();
+    res.json({ data: docsToRows(snap) });
+  } catch (err) {
+    next(err);
+  }
 };
 
 // --- Reminders ---
 export const getReminders = async (req, res, next) => {
   try {
-    const result = await pool.query('SELECT * FROM reminders ORDER BY due_date ASC');
-    const calibrations = result.rows.filter(r => r.equipment !== null);
-    const reminders = result.rows;
-    res.json({ calibrations, reminders });
-  } catch (err) { next(err); }
+    const snap = await tenantCol('reminders').orderBy('due_date', 'asc').get();
+    const rows = docsToRows(snap);
+    const calibrations = rows.filter(r => r.equipment !== null && r.equipment !== undefined);
+    res.json({ calibrations, reminders: rows });
+  } catch (err) {
+    next(err);
+  }
 };
 
 export const createReminder = async (req, res, next) => {
@@ -292,28 +315,31 @@ export const createReminder = async (req, res, next) => {
       return res.status(400).json({ error: 'Title and Due Date are required' });
     }
 
-    const tenantId = req.user?.tenantId || 1;
-
-    const result = await pool.query(
-      `INSERT INTO reminders (tenant_id, title, description, due_date, priority, reminder_type, alert_before, alert_unit, repeat_type, assigned_to, notes, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'Pending') RETURNING *`,
-      [
-        tenantId,
-        title,
-        description || null,
-        due_date,
-        priority || 'Normal',
-        reminder_type || 'General',
-        alert_before !== undefined ? parseInt(alert_before) : 3,
-        alert_unit || 'Days',
-        repeat_type || 'None',
-        assigned_to || null,
-        notes || null
-      ]
-    );
-
-    res.status(201).json({ success: true, reminder: result.rows[0] });
-  } catch (err) { next(err); }
+    const id = await nextId('reminders');
+    const now = new Date().toISOString();
+    const reminder = {
+      id,
+      tenant_id: getTenantId(),
+      title,
+      description: description || null,
+      due_date,
+      priority: priority || 'Normal',
+      reminder_type: reminder_type || 'General',
+      alert_before: alert_before !== undefined ? parseInt(alert_before, 10) : 3,
+      alert_unit: alert_unit || 'Days',
+      repeat_type: repeat_type || 'None',
+      assigned_to: assigned_to || null,
+      notes: notes || null,
+      status: 'Pending',
+      equipment: null,
+      created_at: now,
+      updated_at: now,
+    };
+    await tenantCol('reminders').doc(String(id)).set(reminder);
+    res.status(201).json({ success: true, reminder });
+  } catch (err) {
+    next(err);
+  }
 };
 
 export const updateReminder = async (req, res, next) => {
@@ -325,53 +351,56 @@ export const updateReminder = async (req, res, next) => {
       repeat_type, assigned_to, notes
     } = req.body;
 
-    const result = await pool.query(
-      `UPDATE reminders SET
-        title = COALESCE($1, title),
-        description = COALESCE($2, description),
-        due_date = COALESCE($3, due_date),
-        priority = COALESCE($4, priority),
-        status = COALESCE($5, status),
-        reminder_type = COALESCE($6, reminder_type),
-        alert_before = COALESCE($7, alert_before),
-        alert_unit = COALESCE($8, alert_unit),
-        repeat_type = COALESCE($9, repeat_type),
-        assigned_to = COALESCE($10, assigned_to),
-        notes = COALESCE($11, notes),
-        updated_at = NOW()
-       WHERE id = $12 RETURNING *`,
-      [title, description, due_date, priority, status, reminder_type,
-       alert_before !== undefined ? parseInt(alert_before) : null,
-       alert_unit, repeat_type, assigned_to, notes, id]
-    );
-
-    if (!result.rows.length) {
+    const ref = tenantCol('reminders').doc(String(id));
+    const snap = await ref.get();
+    if (!snap.exists) {
       return res.status(404).json({ error: 'Reminder not found' });
     }
-    res.json({ success: true, reminder: result.rows[0] });
-  } catch (err) { next(err); }
+
+    const updates = { updated_at: new Date().toISOString() };
+    if (title !== undefined) updates.title = title;
+    if (description !== undefined) updates.description = description;
+    if (due_date !== undefined) updates.due_date = due_date;
+    if (priority !== undefined) updates.priority = priority;
+    if (status !== undefined) updates.status = status;
+    if (reminder_type !== undefined) updates.reminder_type = reminder_type;
+    if (alert_before !== undefined) updates.alert_before = parseInt(alert_before, 10);
+    if (alert_unit !== undefined) updates.alert_unit = alert_unit;
+    if (repeat_type !== undefined) updates.repeat_type = repeat_type;
+    if (assigned_to !== undefined) updates.assigned_to = assigned_to;
+    if (notes !== undefined) updates.notes = notes;
+
+    await ref.update(updates);
+    res.json({ success: true, reminder: { ...snap.data(), ...updates } });
+  } catch (err) {
+    next(err);
+  }
 };
 
 export const deleteReminder = async (req, res, next) => {
   try {
-    const { id } = req.params;
-    await pool.query('DELETE FROM reminders WHERE id = $1', [id]);
+    await tenantCol('reminders').doc(String(req.params.id)).delete();
     res.json({ success: true });
-  } catch (err) { next(err); }
+  } catch (err) {
+    next(err);
+  }
 };
 
 // --- Stats ---
 export const getStats = async (req, res, next) => {
   try {
-    const ordersRes = await pool.query('SELECT count(*) FROM orders');
-    const articlesRes = await pool.query('SELECT count(*) FROM article_tracking');
-    
+    const [oSnap, aSnap] = await Promise.all([
+      tenantCol('orders').count().get(),
+      tenantCol('article_tracking').count().get(),
+    ]);
     res.json({
       success: true,
       stats: {
-        total_orders: parseInt(ordersRes.rows[0].count),
-        total_articles: parseInt(articlesRes.rows[0].count)
-      }
+        total_orders: oSnap.data().count || 0,
+        total_articles: aSnap.data().count || 0,
+      },
     });
-  } catch (err) { next(err); }
+  } catch (err) {
+    next(err);
+  }
 };
